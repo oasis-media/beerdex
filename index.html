@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beerdex</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,800&display=swap" rel="stylesheet">
+<style>
+:root{--fond:#eef2ec;--carte:#fff;--texte:#12241b;--ambre:#e8a317;--bord:#12241b;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--fond:#0f2118;--carte:#173024;--texte:#eef2ec;--bord:#4d6b5b}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--fond);color:var(--texte);font:16px "Bricolage Grotesque",system-ui,sans-serif}
+h1{font-size:3rem;font-weight:800;margin:8px 0 20px}
+[hidden]{display:none!important}
+form{display:grid;gap:10px;margin-bottom:24px}
+input,button{font:inherit;padding:12px;border:2px solid var(--bord);border-radius:8px;background:var(--carte);color:var(--texte);width:100%}
+button{background:var(--ambre);color:#12241b;font-weight:800;cursor:pointer}
+button.discret{background:none;color:var(--texte);font-weight:400;width:auto;padding:6px 12px}
+button:disabled{opacity:.5}
+#grille{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}
+article{background:var(--carte);border:2px solid var(--bord);border-radius:12px;overflow:hidden}
+article img{width:100%;aspect-ratio:3/4;object-fit:cover;display:block}
+article div{padding:8px 10px}
+article strong{display:block;overflow-wrap:anywhere}
+#message{min-height:1.4em}
+</style>
+</head>
+<body>
+<h1>Beerdex</h1>
+<p id="message" role="status"></p>
+
+<form id="connexion" hidden>
+  <input id="email" type="email" placeholder="E-mail" autocomplete="email" required>
+  <input id="mdp" type="password" placeholder="Mot de passe (6 caractères minimum)" autocomplete="current-password" minlength="6" required>
+  <button value="login">Se connecter</button>
+  <button value="signup" class="discret">Créer un compte</button>
+</form>
+
+<main id="app" hidden>
+  <form id="ajout">
+    <input id="photo" type="file" accept="image/*" capture="environment" aria-label="Photo de la bière" required>
+    <input id="nom" placeholder="Nom de la bière" list="connues" maxlength="80" required>
+    <datalist id="connues"></datalist>
+    <button>Ajouter à ma collection</button>
+  </form>
+  <h2 id="total"></h2>
+  <div id="grille"></div>
+  <p><button id="sortir" class="discret">Se déconnecter</button></p>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.js"></script>
+<script>
+// À REMPLACER : Supabase > Project Settings > Data API / API Keys
+const SUPABASE_URL = 'https://awcexbwaoajklvdqripj.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_KSwNkj2cUg20TH5hQaFtew_vjvDDDeU'; // clé « publishable » ou « anon », jamais la secrète
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+const dire = texte => $('message').textContent = texte;
+let userId = null;
+
+$('connexion').onsubmit = async e => {
+  e.preventDefault();
+  const identifiants = { email: $('email').value, password: $('mdp').value };
+  dire('Connexion…');
+  const { error } = e.submitter.value === 'signup'
+    ? await sb.auth.signUp(identifiants)
+    : await sb.auth.signInWithPassword(identifiants);
+  dire(error ? error.message : '');
+};
+$('sortir').onclick = () => sb.auth.signOut();
+
+sb.auth.onAuthStateChange((_evenement, session) => {
+  const nouvelId = session?.user.id ?? null;
+  $('connexion').hidden = !!nouvelId;
+  $('app').hidden = !nouvelId;
+  if (nouvelId === userId) return;
+  userId = nouvelId;
+  $('grille').replaceChildren();
+  // setTimeout : évite un blocage de supabase-js dans ce callback
+  if (userId) setTimeout(charger);
+});
+
+async function compresser(fichier) {
+  const image = await createImageBitmap(fichier, { imageOrientation: 'from-image' });
+  const echelle = Math.min(1, 1200 / Math.max(image.width, image.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = image.width * echelle;
+  canvas.height = image.height * echelle;
+  canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+  return new Promise(ok => canvas.toBlob(ok, 'image/jpeg', 0.8));
+}
+
+// Retrouve la bière (sans tenir compte des majuscules) ou la crée
+async function trouverBiere(nom) {
+  const motif = nom.replace(/[\\%_]/g, '\\$&');
+  const chercher = () => sb.from('beers').select('id').ilike('nom', motif).maybeSingle();
+  let { data, error } = await chercher();
+  if (error) throw error;
+  if (data) return data.id;
+  ({ data, error } = await sb.from('beers').insert({ nom }).select('id').single());
+  if (error?.code === '23505') ({ data, error } = await chercher());
+  if (error) throw error;
+  return data.id;
+}
+// Reconnaissance : préremplit le nom dès que la photo est prise
+let nomPropose = '';
+$('photo').onchange = async () => {
+  const fichier = $('photo').files[0];
+  if ($('nom').value === nomPropose) $('nom').value = '';
+  if (!fichier) return;
+  dire('Reconnaissance…');
+  try {
+    const blob = await compresser(fichier);
+    const image = await new Promise(ok => {
+      const lecteur = new FileReader();
+      lecteur.onload = () => ok(lecteur.result.split(',')[1]);
+      lecteur.readAsDataURL(blob);
+    });
+    const connues = [...$('connues').options].map(o => o.value);
+    const { data, error } = await sb.functions.invoke('reconnaitre', { body: { image, connues } });
+    if (error) throw error;
+    if ($('photo').files[0] !== fichier) return; // photo changée entre-temps
+    if (data.nom && !$('nom').value) {
+      $('nom').value = nomPropose = data.nom;
+      dire('Vérifie le nom, puis ajoute.');
+    } else dire(data.nom ? '' : 'Pas reconnue, tape le nom.');
+  } catch {
+    dire('Reconnaissance indisponible, tape le nom.');
+  }
+};
+$('ajout').onsubmit = async e => {
+  e.preventDefault();
+  const bouton = e.submitter;
+  const nom = $('nom').value.trim().replace(/\s+/g, ' ');
+  if (!nom) return;
+  bouton.disabled = true;
+  dire('Envoi…');
+  try {
+    const blob = await compresser($('photo').files[0]);
+    const beerId = await trouverBiere(nom);
+    const chemin = `${userId}/${crypto.randomUUID()}.jpg`;
+    const envoi = await sb.storage.from('photos').upload(chemin, blob, { contentType: 'image/jpeg' });
+    if (envoi.error) throw envoi.error;
+    const { error } = await sb.from('captures').insert({ beer_id: beerId, photo_path: chemin });
+    if (error) throw error;
+    e.target.reset();
+    dire(`${nom} ajoutée !`);
+    await charger();
+  } catch (err) {
+    dire('Échec de l’ajout : ' + err.message);
+  }
+  bouton.disabled = false;
+};
+
+async function charger() {
+  const [captures, bieres] = await Promise.all([
+    sb.from('captures').select('beer_id, photo_path, beers(nom)').order('created_at', { ascending: false }),
+    sb.from('beers').select('nom').order('nom')
+  ]);
+  const erreur = captures.error || bieres.error;
+  if (erreur) return dire('Chargement impossible : ' + erreur.message);
+
+  $('connues').replaceChildren(...bieres.data.map(b => new Option(b.nom)));
+
+  // Une carte par bière, avec la photo la plus récente
+  const uniques = new Map();
+  for (const c of captures.data) {
+    if (!uniques.has(c.beer_id)) uniques.set(c.beer_id, { ...c, fois: 0 });
+    uniques.get(c.beer_id).fois++;
+  }
+  const liste = [...uniques.values()].sort((a, b) => a.beer_id - b.beer_id);
+  $('total').textContent = liste.length
+    ? `${liste.length} bière${liste.length > 1 ? 's' : ''} capturée${liste.length > 1 ? 's' : ''}`
+    : 'Prends ta première bière en photo';
+
+  const urls = liste.length
+    ? (await sb.storage.from('photos').createSignedUrls(liste.map(c => c.photo_path), 3600)).data ?? []
+    : [];
+
+  $('grille').replaceChildren(...liste.map((c, i) => {
+    const carte = document.createElement('article');
+    const img = document.createElement('img');
+    img.src = urls[i]?.signedUrl ?? '';
+    img.alt = c.beers.nom;
+    const legende = document.createElement('div');
+    const nom = document.createElement('strong');
+    nom.textContent = c.beers.nom;
+    legende.append(nom, `n° ${String(c.beer_id).padStart(3, '0')}, bue ${c.fois} fois`);
+    carte.append(img, legende);
+    return carte;
+  }));
+}
+</script>
+<script src="pokedex.js"></script>
+</body>
+</html>
